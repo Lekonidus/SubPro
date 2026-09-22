@@ -44,10 +44,14 @@ def rename_subtitles(video_folder: Path, subtitle_folder: Path) -> None:
     video_files = collect_videos(video_folder)
     subtitle_files = collect_subtitles(subtitle_folder)
 
-    print(f"\nFound {len(video_files)} video file(s) and {len(subtitle_files)} subtitle file(s).")
+    print(
+        f"\nFound {len(video_files)} video file(s) and {len(subtitle_files)} subtitle file(s)."
+    )
 
     if len(video_files) != len(subtitle_files):
-        print("❌ Error: Number of video files does not match number of subtitle files.")
+        print(
+            "❌ Error: Number of video files does not match number of subtitle files."
+        )
         print("Aborting rename operation.")
         return
 
@@ -59,8 +63,8 @@ def rename_subtitles(video_folder: Path, subtitle_folder: Path) -> None:
         try:
             if sub.name != new_name:
                 sub.rename(new_path)
-        except Exception as e:
-            print(f"⚠️ Error renaming '{sub.name}': {e}")
+        except OSError as error:
+            print(f"⚠️ Error renaming '{sub.name}': {error}")
 
     print("\n✅ Renaming complete.")
 

@@ -1,1 +1,5 @@
 chardet>=5.0.0
+ctranslate2>=4.8.0,<5
+huggingface-hub>=0.34.0,<1
+rapidfuzz>=3.14.0
+tokenizers>=0.22.0,<0.24

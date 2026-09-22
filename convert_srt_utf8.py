@@ -33,8 +33,8 @@ def convert_to_utf8(file_path: Path) -> None:
         content = file_path.read_text(encoding=detected)
         file_path.write_text(content, encoding="utf-8")
         print(f"→ Converted '{file_path}' from {detected} to UTF-8.")
-    except Exception as e:
-        print(f"✗ Failed to convert '{file_path}': {e}")
+    except (OSError, UnicodeError) as error:
+        print(f"✗ Failed to convert '{file_path}': {error}")
 
 
 def main() -> None:
