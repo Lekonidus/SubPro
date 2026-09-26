@@ -220,21 +220,22 @@ def apply_theme(root: tk.Tk) -> dict[str, str]:
         darkcolor=c["accent"],
         thickness=6,
     )
-    style.configure(
-        "Vertical.TScrollbar",
-        background=c["lighter_background"],
-        troughcolor=c["dark_background"],
-        arrowcolor=c["foreground"],
-        gripcount=0,
-        relief="flat",
-        **flat,
-    )
-    style.map("Vertical.TScrollbar", background=[("active", c["selection"])])
+    for scrollbar in ("Vertical.TScrollbar", "Horizontal.TScrollbar"):
+        style.configure(
+            scrollbar,
+            background=c["lighter_background"],
+            troughcolor=c["dark_background"],
+            arrowcolor=c["foreground"],
+            gripcount=0,
+            relief="flat",
+            **flat,
+        )
+        style.map(scrollbar, background=[("active", c["selection"])])
     return c
 
 
 LOG_COLORS = {"ok": "green", "error": "red", "warn": "bright_yellow", "step": "cyan"}
-LOG_SYMBOLS = {"ok": "✓✅", "error": "✗❌", "warn": "⚠", "step": "→[="}
+LOG_SYMBOLS = {"ok": "✓", "error": "✗", "warn": "⚠", "step": "→[="}
 
 
 class SubtitleProcessorGUI:
@@ -356,16 +357,27 @@ class SubtitleProcessorGUI:
             "Ready. Select video and subtitle folders, then click Process Subtitles."
         )
 
+    def ask_directory(self, title: str, initial: str) -> str:
+        # Tk's own picker hard-codes a white file list; zenity gives the native,
+        # desktop-themed GTK picker when it is installed.
+        if shutil.which("zenity"):
+            command = ["zenity", "--file-selection", "--directory", f"--title={title}"]
+            if initial:
+                command.append(f"--filename={Path(initial).expanduser()}/")
+            result = subprocess.run(
+                command, capture_output=True, text=True, check=False
+            )
+            return result.stdout.strip() if result.returncode == 0 else ""
+        return filedialog.askdirectory(title=title, initialdir=initial or None)
+
     def browse_video_folder(self) -> None:
-        folder = filedialog.askdirectory(title="Select Video Folder")
+        folder = self.ask_directory("Select Video Folder", self.video_folder.get())
         if folder:
             self.video_folder.set(folder)
 
     def browse_subtitle_folder(self) -> None:
-        initial = self.subtitle_folder.get() or None
-        folder = filedialog.askdirectory(
-            title="Select Subtitle Folder",
-            initialdir=initial,
+        folder = self.ask_directory(
+            "Select Subtitle Folder", self.subtitle_folder.get()
         )
         if folder:
             self.subtitle_folder.set(folder)
@@ -449,7 +461,7 @@ class SubtitleProcessorGUI:
             if self.skipped:
                 names = ", ".join(sorted(video.name for video in self.skipped))
                 self.log_message(
-                    f"\n⚠️ Finished with {len(self.skipped)} skipped: {names}"
+                    f"\n⚠ Finished with {len(self.skipped)} skipped: {names}"
                 )
                 self.root.after(
                     0,
@@ -461,7 +473,7 @@ class SubtitleProcessorGUI:
                 )
                 return
 
-            self.log_message("\n✅ Processing complete!")
+            self.log_message("\n✓ Processing complete!")
             self.root.after(
                 0,
                 lambda: messagebox.showinfo(
@@ -473,7 +485,7 @@ class SubtitleProcessorGUI:
 
         except Exception as error:  # noqa: BLE001 - GUI boundary reports all failures
             error_message = str(error)
-            self.log_message(f"\n❌ Error during processing: {error_message}")
+            self.log_message(f"\n✗ Error during processing: {error_message}")
             self.root.after(
                 0,
                 lambda: messagebox.showerror(
@@ -579,7 +591,7 @@ class SubtitleProcessorGUI:
         try:
             renames = plan_renames(pairs, self.subtitle_dir)
         except ValueError as error:
-            self.log_message(f"❌ Error: {error}")
+            self.log_message(f"✗ Error: {error}")
             raise RuntimeError(f"{error}; nothing was renamed") from error
 
         renamed_count = 0
@@ -600,7 +612,7 @@ class SubtitleProcessorGUI:
                         f"✓ '{subtitle_file.name}' already has correct name"
                     )
             except OSError as error:
-                self.log_message(f"⚠️ Error renaming '{subtitle_file.name}': {error}")
+                self.log_message(f"⚠ Error renaming '{subtitle_file.name}': {error}")
                 failed_count += 1
 
             start = 50 if self.sync_on else 33
@@ -643,7 +655,7 @@ class SubtitleProcessorGUI:
             dest = video_folder / src.name
 
             if not src.exists():
-                self.log_message(f"⚠️ Expected subtitle missing: '{src.name}'")
+                self.log_message(f"⚠ Expected subtitle missing: '{src.name}'")
                 failed_count += 1
                 continue
 
@@ -658,7 +670,7 @@ class SubtitleProcessorGUI:
                 self.log_message(f"→ Moved '{src.name}' → '{video_folder}'")
                 moved_count += 1
             except OSError as error:
-                self.log_message(f"⚠️ Error moving '{src.name}': {error}")
+                self.log_message(f"⚠ Error moving '{src.name}': {error}")
                 failed_count += 1
             finally:
                 partial.unlink(missing_ok=True)
