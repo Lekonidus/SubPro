@@ -17,7 +17,8 @@ from rapidfuzz.fuzz import token_set_ratio
 from local_nllb import BACKEND_ID, translate_hebrew_local
 from srt_io import Cue
 
-_TAG = re.compile(r"<[^>]*>")
+# HTML-style tags plus ASS override codes like {\an8} that ffmpeg keeps in SRT.
+_TAG = re.compile(r"<[^>]*>|\{[^}]*\}")
 _BRACKETED = re.compile(r"\[[^\]]*]|\([^)]*\)")
 _WORDS = re.compile(r"[^\w']+", re.UNICODE)
 
@@ -269,6 +270,7 @@ def synchronize(
     hebrew: list[Cue],
     english: list[Cue],
     translator: Callable[[list[str]], list[str]] = translate_hebrew,
+    notify: Callable[[str], None] = lambda message: None,
 ) -> tuple[list[Cue], SyncModel]:
     """Sync from a spread sample of cues, falling back to translating every cue."""
     dialogue_count = sum(1 for cue in hebrew if is_dialogue(cue))
@@ -278,6 +280,10 @@ def synchronize(
     except RuntimeError:
         if dialogue_count <= SAMPLED_TRANSLATION_COUNT:
             raise
+        notify(
+            f"Sample was not enough; translating all {dialogue_count} lines "
+            "(this can take several minutes)..."
+        )
         matches = align_cues(hebrew, english, translator, max_translations=None)
         model = fit_timing_model(hebrew, english, matches)
     return [cue.shifted(model.scale, model.offset_ms) for cue in hebrew], model

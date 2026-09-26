@@ -14,7 +14,7 @@ from extract_english import (
     SubtitleTrack,
     choose_english_track,
 )
-from rename_subtitles import plan_renames
+from rename_subtitles import pair_files, plan_renames
 from srt_io import (
     Cue,
     convert_to_utf8,
@@ -23,7 +23,12 @@ from srt_io import (
     render_srt,
     write_srt,
 )
-from sync_align import SAMPLED_TRANSLATION_COUNT, sample_indices, synchronize
+from sync_align import (
+    SAMPLED_TRANSLATION_COUNT,
+    normalize_text,
+    sample_indices,
+    synchronize,
+)
 
 _CUE = "1\r\n00:00:01,000 --> 00:00:02,000\r\n"
 
@@ -185,15 +190,56 @@ class SubtitleSyncTests(unittest.TestCase):
             subs = [folder / "a.srt", folder / "X.srt"]
             for sub in subs:
                 sub.write_text("x")
-            videos = [folder / "X.mkv", folder / "Y.mkv"]
+
+            def plan(*videos: str) -> list[tuple[Path, Path]]:
+                pairs = list(zip([folder / video for video in videos], subs))
+                return plan_renames(pairs, folder)
+
             with self.assertRaisesRegex(ValueError, "overwrite.*X.srt"):
-                plan_renames(videos, subs, folder)
+                plan("X.mkv", "Y.mkv")
             with self.assertRaisesRegex(ValueError, "share.*movie.srt"):
-                plan_renames([folder / "movie.mkv", folder / "movie.mp4"], subs, folder)
-            self.assertEqual(
-                plan_renames([folder / "a.mkv", folder / "X.mp4"], subs, folder),
-                list(zip(subs, subs)),
-            )
+                plan("movie.mkv", "movie.mp4")
+            self.assertEqual(plan("a.mkv", "X.mp4"), list(zip(subs, subs)))
+
+    def test_pairs_by_episode_number_across_naming_styles(self) -> None:
+        videos = [Path(f"Show.S01E{n:02d}.1080p.mkv") for n in (1, 2, 10)]
+        subs = [
+            Path("show.s01e10.heb.srt"),
+            Path("Show 1x02.srt"),
+            Path("SHOW.S1E1.srt"),
+        ]
+        self.assertEqual(
+            [sub.name for _, sub in pair_files(videos, subs)],
+            ["SHOW.S1E1.srt", "Show 1x02.srt", "show.s01e10.heb.srt"],
+        )
+        with self.assertRaisesRegex(ValueError, "S01E03"):
+            pair_files(videos, subs[:2] + [Path("Show.S01E03.srt")])
+        with self.assertRaisesRegex(ValueError, "3 video.*2 subtitle"):
+            pair_files(videos, subs[:2])
+
+    def test_pairs_without_episode_numbers_in_natural_order(self) -> None:
+        videos = [Path(f"Episode {n}.mkv") for n in (1, 2, 10)]
+        subs = [Path("episode 10.srt"), Path("Episode 2.srt"), Path("episode 1.srt")]
+        self.assertEqual(
+            [sub.name for _, sub in pair_files(videos, subs)],
+            ["episode 1.srt", "Episode 2.srt", "episode 10.srt"],
+        )
+
+    def test_parser_keeps_text_from_malformed_files(self) -> None:
+        source = (
+            "1\n00:00:01,000 --> 00:00:02,000\nline a\n\nline b\n\n"
+            "2\n00:00:03,000 --> 00:00:04,000\nX\n"  # no blank line before 3
+            "3\n00:00:05,000 --> 00:00:06,000\nY\n\n"
+            "4\n00:00:07,5 --> 00:00:08,000\n42\n"
+        )
+        cues = parse_srt(source)
+        self.assertEqual([cue.text for cue in cues], ["line a\nline b", "X", "Y", "42"])
+        self.assertEqual(cues[3].start_ms, 7500)
+        with self.assertRaisesRegex(ValueError, "line 2"):
+            parse_srt("1\n00:00:01 --> 00:00:02\nhello\n")
+
+    def test_ass_override_codes_are_not_dialogue_text(self) -> None:
+        self.assertEqual(normalize_text("{\\an8}<i>Hello</i> there"), "hello there")
 
     def test_corrupt_translation_cache_is_retranslated(self) -> None:
         with TemporaryDirectory() as directory:

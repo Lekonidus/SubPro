@@ -11,8 +11,8 @@ from pathlib import Path
 import chardet
 
 _TIMESTAMP = re.compile(
-    r"(\d{1,2}):(\d{2}):(\d{2})[,.](\d{3})\s*-->\s*"
-    r"(\d{1,2}):(\d{2}):(\d{2})[,.](\d{3})(.*)"
+    r"(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})\s*-->\s*"
+    r"(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})(.*)"
 )
 
 
@@ -31,12 +31,14 @@ class Cue:
 
 
 def _to_ms(values: tuple[str, ...]) -> int:
-    hours, minutes, seconds, millis = map(int, values)
+    # A short fraction is still a fraction of a second: ",5" and ",50" are 500ms.
+    hours, minutes, seconds = map(int, values[:3])
+    millis = int(values[3].ljust(3, "0"))
     return ((hours * 60 + minutes) * 60 + seconds) * 1000 + millis
 
 
-_HEBREW_LETTER = re.compile(r"[א-ת]")
-_HEBREW_WORD = re.compile(r"[א-ת]{2,}")
+_HEBREW_LETTER = re.compile(r"[\u05d0-\u05ea]")
+_HEBREW_WORD = re.compile(r"[\u05d0-\u05ea]{2,}")
 _HEBREW_ENCODINGS = {"iso-8859-8", "iso8859-8", "iso-8859-8-i", "windows-1255"}
 
 
@@ -76,35 +78,59 @@ def convert_to_utf8(path: str | Path) -> str | None:
     encoding = detect_encoding(data)
     if encoding == "utf-8":
         return None
-    # Decode before opening for write so a failed decode never truncates the file.
-    path.write_text(data.decode(encoding), encoding="utf-8", newline="")
+    _replace_text(path, data.decode(encoding), newline="")
     return encoding
 
 
+def _is_index(line: str) -> bool:
+    return line.isascii() and line.isdigit()
+
+
 def parse_srt(text: str) -> list[Cue]:
+    """Parse SRT line by line so malformed files lose no text.
+
+    Handles blank lines inside a cue and cues with no blank line between them.
+    Raises ValueError on an unreadable timing line instead of dropping the cue,
+    because callers overwrite the source file with what this returns.
+    """
     text = text.replace("\r\n", "\n").replace("\r", "\n").lstrip("\ufeff")
     cues: list[Cue] = []
-    for block in re.split(r"\n[ \t]*\n", text.strip()):
-        lines = block.splitlines()
-        timing_index = next((i for i, line in enumerate(lines) if "-->" in line), None)
-        if timing_index is None:
-            continue
-        match = _TIMESTAMP.fullmatch(lines[timing_index].strip())
-        if not match:
-            continue
-        try:
-            index = int(lines[0].strip()) if timing_index else len(cues) + 1
-        except ValueError:
-            index = len(cues) + 1
-        cues.append(
-            Cue(
-                index=index,
-                start_ms=_to_ms(match.groups()[:4]),
-                end_ms=_to_ms(match.groups()[4:8]),
-                text="\n".join(lines[timing_index + 1 :]).strip(),
-                settings=match.group(9).strip(),
+    timing: re.Match[str] | None = None
+    index = 0
+    lines: list[str] = []
+
+    def finish() -> None:
+        if timing is not None:
+            cues.append(
+                Cue(
+                    index=index,
+                    start_ms=_to_ms(timing.groups()[:4]),
+                    end_ms=_to_ms(timing.groups()[4:8]),
+                    text="\n".join(line for line in lines if line.strip()).strip(),
+                    settings=timing.group(9).strip(),
+                )
             )
-        )
+
+    for number, raw in enumerate(text.split("\n"), 1):
+        line = raw.rstrip()
+        match = _TIMESTAMP.fullmatch(line.strip())
+        if match is None:
+            if "-->" in line:
+                raise ValueError(
+                    f"Unreadable subtitle timing on line {number}: {line!r}"
+                )
+            lines.append(line)
+            continue
+        while lines and not lines[-1].strip():
+            lines.pop()
+        # The number just above a timing line is that cue's index, even when the
+        # file forgot the blank line separating it from the previous cue's text.
+        next_index = len(cues) + (2 if timing else 1)
+        if lines and _is_index(lines[-1].strip()):
+            next_index = int(lines.pop().strip())
+        finish()
+        timing, index, lines = match, next_index, []
+    finish()
     return cues
 
 
@@ -132,8 +158,8 @@ def render_srt(cues: list[Cue]) -> str:
     return "\n\n".join(blocks) + ("\n" if blocks else "")
 
 
-def write_srt(path: str | Path, cues: list[Cue]) -> None:
-    path = Path(path)
+def _replace_text(path: Path, text: str, newline: str | None) -> None:
+    """Write text beside path, then rename over it so readers never see half a file."""
     path.parent.mkdir(parents=True, exist_ok=True)
     # Temporary files are created private, so keep whatever the media player and
     # library already rely on instead of tightening permissions on every write.
@@ -143,13 +169,13 @@ def write_srt(path: str | Path, cues: list[Cue]) -> None:
         with tempfile.NamedTemporaryFile(
             mode="w",
             encoding="utf-8",
-            newline="\n",
+            newline=newline,
             dir=path.parent,
             prefix=f".{path.name}.",
             suffix=".tmp",
             delete=False,
         ) as temporary:
-            temporary.write(render_srt(cues))
+            temporary.write(text)
             temporary.flush()
             temporary_name = temporary.name
         if mode is None:
@@ -161,3 +187,7 @@ def write_srt(path: str | Path, cues: list[Cue]) -> None:
     finally:
         if temporary_name:
             Path(temporary_name).unlink(missing_ok=True)
+
+
+def write_srt(path: str | Path, cues: list[Cue]) -> None:
+    _replace_text(Path(path), render_srt(cues), newline="\n")

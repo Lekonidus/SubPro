@@ -78,7 +78,7 @@ def choose_english_track(tracks: list[SubtitleTrack]) -> SubtitleTrack:
     english = [
         track
         for track in tracks
-        if track.language in {"eng", "en", "english"}
+        if track.language.split("-")[0] in {"eng", "en", "english"}
         or "english" in track.title.lower()
     ]
     if not english:
@@ -141,8 +141,9 @@ def extract_english_srt(
             raise SubtitleExtractionError("ffmpeg produced an empty subtitle file")
         temporary.replace(output)
     except subprocess.CalledProcessError as error:
-        temporary.unlink(missing_ok=True)
         raise SubtitleExtractionError(
             f"ffmpeg could not extract English subtitles: {error}"
-        )
+        ) from error
+    finally:
+        temporary.unlink(missing_ok=True)
     return output, track
