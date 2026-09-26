@@ -5,8 +5,11 @@ from __future__ import annotations
 
 import os
 import shutil
+import subprocess
 import sys
 from pathlib import Path
+
+import tomllib
 
 # Prefer the project venv. mise/system python may share the same binary path
 # as .venv/bin/python, so compare sys.prefix — not the resolved executable.
@@ -39,9 +42,205 @@ except ModuleNotFoundError:
     sys.exit(1)
 
 
+# Fallback when not running on Omarchy: a plain dark palette with the same keys.
+DEFAULT_PALETTE = {
+    "accent": "#7aa2f7",
+    "selection": "#2e3c64",
+    "muted": "#565f89",
+    "background": "#1a1b26",
+    "dark_background": "#16161e",
+    "lighter_background": "#24283b",
+    "foreground": "#c0caf5",
+    "dark_foreground": "#a9b1d6",
+    "bright_foreground": "#e0e6ff",
+    "red": "#f7768e",
+    "green": "#9ece6a",
+    "cyan": "#7dcfff",
+    "bright_yellow": "#e0af68",
+}
+OMARCHY_COLORS = Path.home() / ".local/state/omarchy/current/theme/colors.toml"
+
+
+def load_palette() -> dict[str, str]:
+    """Colors of the active Omarchy theme, falling back to a default dark palette."""
+    palette = dict(DEFAULT_PALETTE)
+    try:
+        theme = tomllib.loads(OMARCHY_COLORS.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return palette
+    palette.update({key: value for key, value in theme.items() if key in palette})
+    return palette
+
+
+def load_font_family() -> str:
+    try:
+        result = subprocess.run(
+            ["omarchy", "font", "current"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return "monospace"
+    return result.stdout.strip() or "monospace"
+
+
+def apply_theme(root: tk.Tk) -> dict[str, str]:
+    """Style Tk/ttk like the rest of the Omarchy desktop: flat, dark, monospace."""
+    c = load_palette()
+    family = load_font_family()
+    c["font"] = family
+    font = (family, 10)
+
+    root.configure(background=c["background"])
+    # Classic Tk widgets, including the folder picker and message boxes.
+    for pattern, value in {
+        "*Font": font,
+        "*Background": c["background"],
+        "*Foreground": c["foreground"],
+        "*activeBackground": c["selection"],
+        "*activeForeground": c["bright_foreground"],
+        "*selectBackground": c["selection"],
+        "*selectForeground": c["bright_foreground"],
+        "*insertBackground": c["foreground"],
+        "*highlightColor": c["accent"],
+        "*highlightBackground": c["background"],
+        "*troughColor": c["dark_background"],
+        "*Entry.Background": c["dark_background"],
+        "*Listbox.Background": c["dark_background"],
+        "*Text.Background": c["dark_background"],
+        "*Button.relief": "flat",
+    }.items():
+        root.option_add(pattern, value)
+
+    style = ttk.Style(root)
+    style.theme_use("clam")
+    flat = {
+        "bordercolor": c["muted"],
+        "lightcolor": c["background"],
+        "darkcolor": c["background"],
+    }
+    style.configure(
+        ".",
+        background=c["background"],
+        foreground=c["foreground"],
+        fieldbackground=c["dark_background"],
+        font=font,
+        troughcolor=c["dark_background"],
+        focuscolor=c["accent"],
+        selectbackground=c["selection"],
+        selectforeground=c["bright_foreground"],
+        **flat,
+    )
+    style.configure(
+        "TLabelframe",
+        background=c["background"],
+        relief="solid",
+        borderwidth=1,
+        bordercolor=c["muted"],
+    )
+    style.configure(
+        "TLabelframe.Label",
+        background=c["background"],
+        foreground=c["accent"],
+        font=(family, 10, "bold"),
+    )
+    style.configure(
+        "TEntry",
+        fieldbackground=c["dark_background"],
+        foreground=c["foreground"],
+        insertcolor=c["foreground"],
+        padding=6,
+        **flat,
+    )
+    style.map(
+        "TEntry",
+        bordercolor=[("focus", c["accent"])],
+        lightcolor=[("focus", c["accent"])],
+    )
+    style.configure(
+        "TButton",
+        background=c["lighter_background"],
+        foreground=c["foreground"],
+        padding=(14, 6),
+        relief="flat",
+        **flat,
+    )
+    style.map(
+        "TButton",
+        background=[
+            ("disabled", c["background"]),
+            ("pressed", c["accent"]),
+            ("active", c["selection"]),
+        ],
+        foreground=[("disabled", c["muted"]), ("pressed", c["dark_background"])],
+        bordercolor=[("focus", c["accent"])],
+    )
+    style.configure(
+        "Accent.TButton",
+        background=c["accent"],
+        foreground=c["dark_background"],
+        font=(family, 10, "bold"),
+        bordercolor=c["accent"],
+        lightcolor=c["accent"],
+        darkcolor=c["accent"],
+    )
+    style.map(
+        "Accent.TButton",
+        background=[
+            ("disabled", c["lighter_background"]),
+            ("pressed", c["selection"]),
+            ("active", c["bright_foreground"]),
+        ],
+        foreground=[("disabled", c["muted"])],
+    )
+    style.configure(
+        "TCheckbutton",
+        background=c["background"],
+        foreground=c["foreground"],
+        indicatorbackground=c["dark_background"],
+        indicatorforeground=c["accent"],
+        indicatorrelief="flat",
+        upperbordercolor=c["muted"],
+        lowerbordercolor=c["muted"],
+    )
+    style.map(
+        "TCheckbutton",
+        background=[("active", c["background"])],
+        foreground=[("active", c["bright_foreground"])],
+        indicatorbackground=[("active", c["lighter_background"])],
+    )
+    style.configure(
+        "Horizontal.TProgressbar",
+        background=c["accent"],
+        troughcolor=c["dark_background"],
+        bordercolor=c["muted"],
+        lightcolor=c["accent"],
+        darkcolor=c["accent"],
+        thickness=6,
+    )
+    style.configure(
+        "Vertical.TScrollbar",
+        background=c["lighter_background"],
+        troughcolor=c["dark_background"],
+        arrowcolor=c["foreground"],
+        gripcount=0,
+        relief="flat",
+        **flat,
+    )
+    style.map("Vertical.TScrollbar", background=[("active", c["selection"])])
+    return c
+
+
+LOG_COLORS = {"ok": "green", "error": "red", "warn": "bright_yellow", "step": "cyan"}
+LOG_SYMBOLS = {"ok": "✓✅", "error": "✗❌", "warn": "⚠", "step": "→[="}
+
+
 class SubtitleProcessorGUI:
-    def __init__(self, root: tk.Tk) -> None:
+    def __init__(self, root: tk.Tk, colors: dict[str, str] | None = None) -> None:
         self.root = root
+        self.colors = colors or apply_theme(root)
         self.root.title("SubPro — Subtitle UTF-8 Converter & Renamer")
         self.root.geometry("640x520")
         self.root.minsize(520, 420)
@@ -54,20 +253,23 @@ class SubtitleProcessorGUI:
         self.create_widgets()
 
     def create_widgets(self) -> None:
-        title_label = tk.Label(
-            self.root,
+        c = self.colors
+        header = tk.Frame(self.root, background=c["background"])
+        header.pack(fill=tk.X, padx=20, pady=(16, 0))
+        tk.Label(
+            header,
             text="SubPro",
-            font=("Sans", 18, "bold"),
-            pady=6,
-        )
-        title_label.pack()
-
-        subtitle = tk.Label(
-            self.root,
-            text="UTF-8 Converter & Renamer",
-            font=("Sans", 11),
-        )
-        subtitle.pack(pady=(0, 8))
+            font=(c["font"], 18, "bold"),
+            foreground=c["accent"],
+            background=c["background"],
+        ).pack(side=tk.LEFT)
+        tk.Label(
+            header,
+            text="convert · sync · rename",
+            font=(c["font"], 10),
+            foreground=c["muted"],
+            background=c["background"],
+        ).pack(side=tk.LEFT, padx=(12, 0), pady=(6, 0))
 
         main_frame = ttk.Frame(self.root, padding="20")
         main_frame.pack(fill=tk.BOTH, expand=True)
@@ -104,6 +306,7 @@ class SubtitleProcessorGUI:
             main_frame,
             text="Process Subtitles",
             command=self.start_processing,
+            style="Accent.TButton",
         )
         self.process_button.pack(pady=16)
 
@@ -119,7 +322,24 @@ class SubtitleProcessorGUI:
         text_frame = ttk.Frame(status_frame)
         text_frame.pack(fill=tk.BOTH, expand=True)
 
-        self.status_text = tk.Text(text_frame, height=12, wrap=tk.WORD)
+        self.status_text = tk.Text(
+            text_frame,
+            height=12,
+            wrap=tk.WORD,
+            background=c["dark_background"],
+            foreground=c["foreground"],
+            insertbackground=c["foreground"],
+            selectbackground=c["selection"],
+            relief=tk.FLAT,
+            borderwidth=0,
+            highlightthickness=0,
+            padx=10,
+            pady=8,
+            font=(c["font"], 10),
+        )
+        # Terminal-style status colors, picked by each line's leading symbol.
+        for tag, color in LOG_COLORS.items():
+            self.status_text.tag_configure(tag, foreground=c[color])
         scrollbar = ttk.Scrollbar(
             text_frame, orient=tk.VERTICAL, command=self.status_text.yview
         )
@@ -155,7 +375,9 @@ class SubtitleProcessorGUI:
         self.root.after(0, self._append_log, message)
 
     def _append_log(self, message: str) -> None:
-        self.status_text.insert(tk.END, f"{message}\n")
+        symbol = message.lstrip()[:1]
+        tag = next((tag for tag in LOG_COLORS if symbol in LOG_SYMBOLS[tag]), "")
+        self.status_text.insert(tk.END, f"{message}\n", tag)
         self.status_text.see(tk.END)
 
     def set_progress(self, value: float) -> None:
@@ -455,13 +677,7 @@ class SubtitleProcessorGUI:
 
 def main() -> None:
     root = tk.Tk()
-    try:
-        style = ttk.Style()
-        if "clam" in style.theme_names():
-            style.theme_use("clam")
-    except tk.TclError:
-        pass
-
+    root.title("SubPro")
     SubtitleProcessorGUI(root)
     root.mainloop()
 
