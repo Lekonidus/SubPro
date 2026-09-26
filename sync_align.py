@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import random
 import re
 from collections.abc import Callable
@@ -79,15 +80,20 @@ def sample_indices(count: int, limit: int | None) -> list[int]:
 def translate_hebrew(texts: list[str]) -> list[str]:
     """Translate locally with NLLB and cache the result for repeatable sync runs."""
     cache_path = _translation_cache_path(texts)
-    if cache_path.exists():
+    try:
         cached = json.loads(cache_path.read_text(encoding="utf-8"))
-        if isinstance(cached, list) and len(cached) == len(texts):
-            return [str(item) for item in cached]
+    except (OSError, ValueError):  # missing, or truncated by an interrupted run
+        cached = None
+    if isinstance(cached, list) and len(cached) == len(texts):
+        return [str(item) for item in cached]
 
     translated = translate_hebrew_local(texts)
-    cache_path.write_text(
+    # Write then rename so an interrupted run can't leave a half-written cache.
+    temporary = cache_path.with_name(f"{cache_path.name}.{os.getpid()}.tmp")
+    temporary.write_text(
         json.dumps(translated, ensure_ascii=False, indent=2), encoding="utf-8"
     )
+    temporary.replace(cache_path)
     return translated
 
 

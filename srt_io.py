@@ -35,6 +35,19 @@ def _to_ms(values: tuple[str, ...]) -> int:
     return ((hours * 60 + minutes) * 60 + seconds) * 1000 + millis
 
 
+_HEBREW_LETTER = re.compile(r"[א-ת]")
+_HEBREW_WORD = re.compile(r"[א-ת]{2,}")
+_HEBREW_ENCODINGS = {"iso-8859-8", "iso8859-8", "iso-8859-8-i", "windows-1255"}
+
+
+def _looks_hebrew(text: str) -> bool:
+    # Real Hebrew letters come in words; accented Latin decoded as cp1255 gives
+    # isolated letters between ASCII ones ("Déjà" -> "Dיjא").
+    letters = len(_HEBREW_LETTER.findall(text))
+    in_words = sum(len(word) for word in _HEBREW_WORD.findall(text))
+    return letters > 0 and in_words >= 0.8 * letters
+
+
 def detect_encoding(data: bytes) -> str:
     if data.startswith(b"\xef\xbb\xbf"):
         return "utf-8-sig"
@@ -42,8 +55,30 @@ def detect_encoding(data: bytes) -> str:
         data.decode("utf-8")
         return "utf-8"
     except UnicodeDecodeError:
-        result = chardet.detect(data)
-        return result.get("encoding") or "windows-1255"
+        pass
+    # chardet guesses near-randomly on short files (KZ1048, MacCyrillic, ...) and
+    # labels Hebrew as ISO-8859-8, which lacks the …, “” and nikud that cp1255
+    # subtitles use, so prefer cp1255 whenever the text is plausibly Hebrew.
+    guess = (chardet.detect(data).get("encoding") or "").lower()
+    try:
+        text = data.decode("cp1255")
+    except UnicodeDecodeError:
+        return guess or "cp1255"
+    if not guess or guess in _HEBREW_ENCODINGS or _looks_hebrew(text):
+        return "cp1255"
+    return guess
+
+
+def convert_to_utf8(path: str | Path) -> str | None:
+    """Rewrite a file as UTF-8; return its old encoding, or None if already UTF-8."""
+    path = Path(path)
+    data = path.read_bytes()
+    encoding = detect_encoding(data)
+    if encoding == "utf-8":
+        return None
+    # Decode before opening for write so a failed decode never truncates the file.
+    path.write_text(data.decode(encoding), encoding="utf-8", newline="")
+    return encoding
 
 
 def parse_srt(text: str) -> list[Cue]:

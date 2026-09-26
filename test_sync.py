@@ -2,17 +2,30 @@
 
 from __future__ import annotations
 
+import json
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest import mock
 
+import sync_align
 from extract_english import (
     SubtitleExtractionError,
     SubtitleTrack,
     choose_english_track,
 )
-from srt_io import Cue, parse_srt, render_srt, write_srt
+from rename_subtitles import plan_renames
+from srt_io import (
+    Cue,
+    convert_to_utf8,
+    detect_encoding,
+    parse_srt,
+    render_srt,
+    write_srt,
+)
 from sync_align import SAMPLED_TRANSLATION_COUNT, sample_indices, synchronize
+
+_CUE = "1\r\n00:00:01,000 --> 00:00:02,000\r\n"
 
 
 class SubtitleSyncTests(unittest.TestCase):
@@ -145,6 +158,60 @@ class SubtitleSyncTests(unittest.TestCase):
         self.assertEqual(len(sampled), SAMPLED_TRANSLATION_COUNT)
         self.assertEqual(sampled[0], 0)
         self.assertEqual(sampled[-1], 899)
+
+    def test_detects_cp1255_where_chardet_guesses_wrong(self) -> None:
+        # chardet reads these as KZ1048 and ISO-8859-8 (which drops … and “”).
+        for text in ("שלום\n", "אני בסדר גמור, תודה רבה לך… “בסדר”\n"):
+            self.assertEqual(detect_encoding((_CUE + text).encode("cp1255")), "cp1255")
+        self.assertEqual(detect_encoding((_CUE + "שלום").encode()), "utf-8")
+        self.assertEqual(detect_encoding(("\ufeff" + _CUE).encode()), "utf-8-sig")
+
+    def test_accented_latin_is_not_mistaken_for_hebrew(self) -> None:
+        data = (_CUE + "Déjà vu, café crème, très élégant.\n").encode("latin-1")
+        self.assertNotEqual(detect_encoding(data), "cp1255")
+
+    def test_convert_to_utf8_keeps_text_and_line_endings(self) -> None:
+        text = _CUE + "לך… “בסדר”\r\n"
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "movie.srt"
+            path.write_bytes(text.encode("cp1255"))
+            self.assertEqual(convert_to_utf8(path), "cp1255")
+            self.assertEqual(path.read_bytes(), text.encode("utf-8"))
+            self.assertIsNone(convert_to_utf8(path))
+
+    def test_rename_plan_refuses_to_overwrite(self) -> None:
+        with TemporaryDirectory() as directory:
+            folder = Path(directory)
+            subs = [folder / "a.srt", folder / "X.srt"]
+            for sub in subs:
+                sub.write_text("x")
+            videos = [folder / "X.mkv", folder / "Y.mkv"]
+            with self.assertRaisesRegex(ValueError, "overwrite.*X.srt"):
+                plan_renames(videos, subs, folder)
+            with self.assertRaisesRegex(ValueError, "share.*movie.srt"):
+                plan_renames([folder / "movie.mkv", folder / "movie.mp4"], subs, folder)
+            self.assertEqual(
+                plan_renames([folder / "a.mkv", folder / "X.mp4"], subs, folder),
+                list(zip(subs, subs)),
+            )
+
+    def test_corrupt_translation_cache_is_retranslated(self) -> None:
+        with TemporaryDirectory() as directory:
+            cache = Path(directory) / "he-en-test.json"
+            cache.write_text('["half-writ', encoding="utf-8")
+            with (
+                mock.patch.object(
+                    sync_align, "_translation_cache_path", return_value=cache
+                ),
+                mock.patch.object(
+                    sync_align, "translate_hebrew_local", return_value=["hi"]
+                ),
+            ):
+                self.assertEqual(sync_align.translate_hebrew(["שלום"]), ["hi"])
+            self.assertEqual(json.loads(cache.read_text(encoding="utf-8")), ["hi"])
+            self.assertEqual(
+                [item.name for item in Path(directory).iterdir()], [cache.name]
+            )
 
 
 if __name__ == "__main__":

@@ -21,10 +21,9 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 try:
-    import chardet
-
     from extract_english import extract_english_srt
-    from srt_io import load_srt, write_srt
+    from rename_subtitles import plan_renames
+    from srt_io import convert_to_utf8, load_srt, write_srt
     from sync_align import synchronize
 except ModuleNotFoundError:
     sys.stderr.write(
@@ -34,7 +33,6 @@ except ModuleNotFoundError:
     )
     sys.exit(1)
 
-UTF8_ALIASES = {"utf-8", "utf8", "ascii"}
 VIDEO_EXTENSIONS = (
     ".m4v",
     ".mkv",
@@ -247,11 +245,6 @@ class SubtitleProcessorGUI:
             self.is_processing = False
             self.root.after(0, lambda: self.process_button.config(state="normal"))
 
-    def detect_encoding(self, file_path: Path) -> str | None:
-        result = chardet.detect(file_path.read_bytes())
-        encoding = result.get("encoding")
-        return encoding.lower() if encoding else None
-
     def convert_to_utf8(self) -> None:
         subtitle_folder = Path(self.subtitle_folder.get())
         srt_files = sorted(
@@ -272,19 +265,12 @@ class SubtitleProcessorGUI:
 
         for i, file_path in enumerate(srt_files):
             try:
-                detected = self.detect_encoding(file_path)
+                detected = convert_to_utf8(file_path)
 
-                if detected in UTF8_ALIASES:
+                if detected is None:
                     self.log_message(f"✓ '{file_path.name}' is already UTF-8")
                     already_utf8_count += 1
-                elif not detected:
-                    self.log_message(
-                        f"✗ Could not detect encoding for '{file_path.name}'"
-                    )
-                    failed_count += 1
                 else:
-                    content = file_path.read_text(encoding=detected)
-                    file_path.write_text(content, encoding="utf-8")
                     self.log_message(
                         f"→ Converted '{file_path.name}' from {detected} to UTF-8"
                     )
@@ -375,14 +361,17 @@ class SubtitleProcessorGUI:
             self.log_message(error_msg)
             raise RuntimeError("File count mismatch")
 
+        try:
+            pairs = plan_renames(video_files, subtitle_files, subtitle_folder)
+        except ValueError as error:
+            self.log_message(f"❌ Error: {error}")
+            raise RuntimeError(f"{error}; nothing was renamed") from error
+
         renamed_count = 0
         failed_count = 0
 
-        for i, (video_file, subtitle_file) in enumerate(
-            zip(video_files, subtitle_files)
-        ):
-            new_name = video_file.stem + ".srt"
-            new_path = subtitle_folder / new_name
+        for i, (subtitle_file, new_path) in enumerate(pairs):
+            new_name = new_path.name
 
             try:
                 if subtitle_file.name != new_name:
@@ -401,9 +390,7 @@ class SubtitleProcessorGUI:
 
             start = 50 if self.sync_enabled.get() else 33
             end = 75 if self.sync_enabled.get() else 66
-            self.progress_var.set(
-                start + ((i + 1) / len(video_files) * (end - start))
-            )
+            self.progress_var.set(start + ((i + 1) / len(video_files) * (end - start)))
 
         if failed_count:
             raise RuntimeError(
@@ -460,9 +447,7 @@ class SubtitleProcessorGUI:
                 start + ((i + 1) / max(len(video_files), 1) * (100 - start))
             )
 
-        self.log_message(
-            f"Move Summary: {moved_count} moved, {failed_count} failed"
-        )
+        self.log_message(f"Move Summary: {moved_count} moved, {failed_count} failed")
         if failed_count:
             raise RuntimeError(
                 f"Failed to move {failed_count} subtitle file(s) into the video folder."
