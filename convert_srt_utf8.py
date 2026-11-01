@@ -17,8 +17,13 @@ def convert_to_utf8(file_path: Path) -> None:
         return
     if detected is None:
         print(f"✓ '{file_path}' is already in UTF-8.")
+    elif detected.backup:
+        print(
+            f"⚠ Converted '{file_path}' from {detected.encoding} to UTF-8; the "
+            f"original is kept as '{detected.backup.name}'."
+        )
     else:
-        print(f"→ Converted '{file_path}' from {detected} to UTF-8.")
+        print(f"→ Converted '{file_path}' from {detected.encoding} to UTF-8.")
 
 
 def main() -> None:

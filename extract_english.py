@@ -33,6 +33,7 @@ class SubtitleTrack:
     language: str
     title: str
     codec: str
+    forced: bool = False
 
 
 class SubtitleExtractionError(RuntimeError):
@@ -54,12 +55,19 @@ def list_subtitle_tracks(video: str | Path) -> list[SubtitleTrack]:
         "-select_streams",
         "s",
         "-show_entries",
-        "stream=index,codec_name:stream_tags=language,title",
+        "stream=index,codec_name:stream_disposition=forced:stream_tags=language,title",
         "-of",
         "json",
         str(video),
     ]
-    result = subprocess.run(command, capture_output=True, text=True, check=True)
+    try:
+        result = subprocess.run(
+            command, capture_output=True, text=True, errors="replace", check=True
+        )
+    except subprocess.CalledProcessError as error:
+        raise SubtitleExtractionError(
+            f"ffprobe could not read the video: {error.stderr.strip()}"
+        ) from error
     tracks = []
     for stream in json.loads(result.stdout).get("streams", []):
         tags = stream.get("tags", {})
@@ -69,6 +77,7 @@ def list_subtitle_tracks(video: str | Path) -> list[SubtitleTrack]:
                 language=tags.get("language", "").lower(),
                 title=tags.get("title", ""),
                 codec=stream.get("codec_name", ""),
+                forced=bool(stream.get("disposition", {}).get("forced")),
             )
         )
     return tracks
@@ -94,8 +103,11 @@ def choose_english_track(tracks: list[SubtitleTrack]) -> SubtitleTrack:
     def rank(track: SubtitleTrack) -> tuple[int, int, int, int]:
         title = track.title.lower()
         return (
+            # Forced tracks hold only signs and foreign-language lines; many are
+            # flagged in the container but just titled "English". A full track in
+            # another text codec (ass, mov_text) still beats a forced SubRip one.
+            1 if track.forced or "forced" in title else 0,
             0 if track.codec == "subrip" else 1,
-            1 if "forced" in title else 0,
             0 if any(word in title for word in ("sdh", "full", "complete")) else 1,
             track.stream_index,
         )
@@ -104,15 +116,24 @@ def choose_english_track(tracks: list[SubtitleTrack]) -> SubtitleTrack:
 
 
 def extract_english_srt(
-    video: str | Path, output: str | Path | None = None
+    video: str | Path,
+    output: str | Path | None = None,
+    track: SubtitleTrack | None = None,
 ) -> tuple[Path, SubtitleTrack]:
+    """Extract the English track; `track` skips the probe when it was already chosen."""
     video = Path(video)
-    track = choose_english_track(list_subtitle_tracks(video))
+    if track is None:
+        track = choose_english_track(list_subtitle_tracks(video))
     if output is None:
         cache_dir = Path(tempfile.gettempdir()) / "subpro"
         cache_dir.mkdir(exist_ok=True)
         stat = video.stat()
-        output = cache_dir / f"{video.stem}.{stat.st_size}.{stat.st_mtime_ns}.eng.srt"
+        # The stream index is part of the key so a different track choice never
+        # reuses another track's extraction.
+        output = cache_dir / (
+            f"{video.stem}.{stat.st_size}.{stat.st_mtime_ns}"
+            f".{track.stream_index}.eng.srt"
+        )
     output = Path(output)
     if output.is_file() and output.stat().st_size:
         return output, track
@@ -136,13 +157,15 @@ def extract_english_srt(
         str(temporary),
     ]
     try:
-        subprocess.run(command, check=True)
+        subprocess.run(
+            command, capture_output=True, text=True, errors="replace", check=True
+        )
         if not temporary.is_file() or temporary.stat().st_size == 0:
             raise SubtitleExtractionError("ffmpeg produced an empty subtitle file")
         temporary.replace(output)
     except subprocess.CalledProcessError as error:
         raise SubtitleExtractionError(
-            f"ffmpeg could not extract English subtitles: {error}"
+            f"ffmpeg could not extract English subtitles: {error.stderr.strip()}"
         ) from error
     finally:
         temporary.unlink(missing_ok=True)

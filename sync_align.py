@@ -8,7 +8,7 @@ import os
 import random
 import re
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from statistics import median, stdev
 
@@ -16,6 +16,11 @@ from rapidfuzz.fuzz import token_set_ratio
 
 from local_nllb import BACKEND_ID, translate_hebrew_local
 from srt_io import Cue
+
+
+class SyncError(RuntimeError):
+    """The subtitles can't be placed reliably; callers leave the file untouched."""
+
 
 # HTML-style tags plus ASS override codes like {\an8} that ffmpeg keeps in SRT.
 _TAG = re.compile(r"<[^>]*>|\{[^}]*\}")
@@ -31,6 +36,31 @@ class Match:
     translation: str
 
 
+def _clock(ms: int) -> str:
+    return f"{ms // 60_000}:{ms // 1000 % 60:02d}"
+
+
+@dataclass(frozen=True, slots=True)
+class Segment:
+    """A stretch of the subtitle whose matches agree on a shift of their own.
+
+    That is what a release with a longer or shorter opening, or one scene more or
+    less, looks like: its lines still match, but miss the main fit by one amount.
+    """
+
+    start_ms: int  # Hebrew times of the first and last agreeing match
+    end_ms: int
+    shift_ms: float  # on top of the main fit
+    matches: int
+
+    def describe(self) -> str:
+        return (
+            f"lines {_clock(self.start_ms)}-{_clock(self.end_ms)} moved "
+            f"{self.shift_ms / 1000:+.1f}s more than the rest ({self.matches} "
+            "matches agree; probably a different cut of the video)"
+        )
+
+
 @dataclass(frozen=True, slots=True)
 class SyncModel:
     scale: float
@@ -39,6 +69,34 @@ class SyncModel:
     median_residual_ms: float
     p95_residual_ms: float
     offset_error_ms: float
+    segments: tuple[Segment, ...] = ()
+    # Hebrew start times of lines between a segment and the nearest main-fit
+    # anchor. No match ties them to either side (a translator credit, a scene
+    # this video lacks, or a line the alignment left out), so they keep the main
+    # fit, and may belong to the moved stretch instead.
+    unsure_ms: tuple[int, ...] = ()
+
+    def notes(self) -> list[str]:
+        """What a person should check by eye; empty for an ordinary sync."""
+        notes = [segment.describe() for segment in self.segments]
+        if times := self.unsure_ms:
+            notes.append(
+                f"{len(times)} line(s) at {_clock(min(times))}-{_clock(max(times))}, "
+                "between a moved stretch and the rest, match neither; they keep "
+                "the main shift"
+            )
+        return notes
+
+    def place(self, cue: Cue) -> Cue:
+        extra = next(
+            (
+                s.shift_ms
+                for s in self.segments
+                if s.start_ms <= cue.start_ms <= s.end_ms
+            ),
+            0.0,
+        )
+        return cue.shifted(self.scale, self.offset_ms + extra)
 
 
 # Independently authored subtitles place cue boundaries a few hundred milliseconds
@@ -47,6 +105,21 @@ class SyncModel:
 SAMPLED_TRANSLATION_COUNT = 220
 MAX_ANCHOR_SPREAD_MS = 900.0
 MAX_OFFSET_ERROR_MS = 120.0
+# A release with an extra or missing scene still matches its lines, but they all
+# miss the fitted shift by about the same amount. Random mismatches miss by
+# scattered amounts, and lines with no English counterpart (a foreign-language
+# scene) produce no match at all, so neither looks like this. Such a stretch gets
+# its own shift (a Segment) instead of being placed by the main fit.
+MIN_CUT_MATCHES = 4
+MIN_CUT_SHIFT_MS = 5000.0
+MAX_CUT_STRAYS = 1
+# Sampling sees one line in every len(dialogue)/220, so a short stretch would hold
+# too few sampled matches to count, and its edges would fall between samples.
+# After the sampled fit, every line near a match that misses it by
+# MIN_CUT_SHIFT_MS or more, and near either end of the file (where releases
+# differ most: openings, logos, credits), is translated too, in DENSE_SAMPLE_GAPS
+# sampling gaps on each side.
+DENSE_SAMPLE_GAPS = 2
 
 
 def normalize_text(text: str) -> str:
@@ -98,20 +171,36 @@ def translate_hebrew(texts: list[str]) -> list[str]:
     return translated
 
 
+def sample_texts(
+    hebrew: list[Cue], max_translations: int | None = SAMPLED_TRANSLATION_COUNT
+) -> tuple[list[int], list[str]]:
+    """The Hebrew cues align_cues translates, and the text it sends the translator.
+
+    Translating these ahead of time fills the cache align_cues then reads.
+    """
+    dialogue = [i for i, cue in enumerate(hebrew) if is_dialogue(cue)]
+    sampled = [dialogue[p] for p in sample_indices(len(dialogue), max_translations)]
+    return sampled, [normalize_text(hebrew[i].text) for i in sampled]
+
+
 def align_cues(
     hebrew: list[Cue],
     english: list[Cue],
     translator: Callable[[list[str]], list[str]] = translate_hebrew,
     max_translations: int | None = SAMPLED_TRANSLATION_COUNT,
+    indices: list[int] | None = None,
 ) -> list[Match]:
-    """Globally align translated Hebrew with English, allowing unmatched cues."""
+    """Globally align translated Hebrew with English, allowing unmatched cues.
+
+    Aligns the spread sample, or exactly the Hebrew cues in `indices` (ascending).
+    """
     english_dialogue = [(i, cue) for i, cue in enumerate(english) if is_dialogue(cue)]
-    hebrew_dialogue = [i for i, cue in enumerate(hebrew) if is_dialogue(cue)]
-    sampled = [
-        hebrew_dialogue[position]
-        for position in sample_indices(len(hebrew_dialogue), max_translations)
-    ]
-    translations = translator([normalize_text(hebrew[i].text) for i in sampled])
+    if indices is None:
+        sampled, texts = sample_texts(hebrew, max_translations)
+    else:
+        sampled = indices
+        texts = [normalize_text(hebrew[i].text) for i in indices]
+    translations = translator(texts)
     normalized_translations = [normalize_text(text) for text in translations]
     normalized_english = [normalize_text(cue.text) for _, cue in english_dialogue]
     n, m = len(sampled), len(english_dialogue)
@@ -182,9 +271,7 @@ def fit_timing_model(
     tolerance_ms: int = 1600,
 ) -> SyncModel:
     if len(matches) < 8:
-        raise RuntimeError(
-            f"Too few reliable subtitle matches ({len(matches)}; need 8)"
-        )
+        raise SyncError(f"Too few reliable subtitle matches ({len(matches)}; need 8)")
     points = [
         (
             float(hebrew[match.hebrew_index].start_ms),
@@ -212,7 +299,7 @@ def fit_timing_model(
         if len(inliers) > len(best):
             best = inliers
     if len(best) < 8:
-        raise RuntimeError("Could not find a consistent timing transform")
+        raise SyncError("Could not find a consistent timing transform")
 
     # Tighten the inlier set around the transform, scaled to how precisely this pair
     # of subtitle files agrees, so both same-source and independently authored
@@ -232,10 +319,14 @@ def fit_timing_model(
             break
         best = refined
     scale, offset = _linear_fit([points[i] for i in best])
+    segments, segment_points = _off_segments(
+        points, set(best), scale, offset, tolerance_ms
+    )
     duration = max(cue.start_ms for cue in hebrew)
-    anchor_times = [hebrew[matches[i].hebrew_index].start_ms for i in best]
+    # A different opening is placed by its segment, so it counts as covered.
+    anchor_times = [points[i][0] for i in (*best, *segment_points)]
     if min(anchor_times) > duration * 0.25 or max(anchor_times) < duration * 0.75:
-        raise RuntimeError("Reliable anchors do not cover both the start and end")
+        raise SyncError("Reliable anchors do not cover both the start and end")
 
     residuals = sorted(
         abs(points[i][1] - (scale * points[i][0] + offset)) for i in best
@@ -246,12 +337,12 @@ def fit_timing_model(
         stdev(residuals) / len(residuals) ** 0.5 if len(residuals) > 1 else residuals[0]
     )
     if median_residual > MAX_ANCHOR_SPREAD_MS:
-        raise RuntimeError(
+        raise SyncError(
             "Subtitle matches do not follow one consistent timing shift "
             f"(median disagreement={median_residual:.0f}ms)"
         )
     if offset_error > MAX_OFFSET_ERROR_MS:
-        raise RuntimeError(
+        raise SyncError(
             "Not enough agreeing anchors to place the subtitles precisely "
             f"(timing uncertainty={offset_error:.0f}ms from {len(residuals)} anchors)"
         )
@@ -263,7 +354,112 @@ def fit_timing_model(
         median_residual_ms=median_residual,
         p95_residual_ms=p95_residual,
         offset_error_ms=offset_error,
+        segments=segments,
     )
+
+
+def _off_segments(
+    points: list[tuple[float, float]],
+    inliers: set[int],
+    scale: float,
+    offset: float,
+    tolerance_ms: int,
+) -> tuple[tuple[Segment, ...], list[int]]:
+    """Runs of matches that agree on a shift far from the fitted one.
+
+    A run may step over MAX_CUT_STRAYS consecutive matches that don't agree: the
+    global alignment sometimes pairs a short line ("Yes.") with a neighbouring
+    cue, and one such mis-pair must not split a different cut into pieces too
+    short to count. Returns the segments and the indices of their agreeing points.
+    """
+    residuals = [y - (scale * x + offset) for x, y in points]
+
+    def far(index: int) -> bool:
+        return index not in inliers and abs(residuals[index]) >= MIN_CUT_SHIFT_MS
+
+    segments: list[Segment] = []
+    members: list[int] = []
+    start = 0
+    while start < len(points):
+        if not far(start):
+            start += 1
+            continue
+        run, strays, index = [start], 0, start + 1
+        while index < len(points) and strays <= MAX_CUT_STRAYS:
+            shift = median(residuals[i] for i in run)
+            if far(index) and abs(residuals[index] - shift) <= tolerance_ms:
+                run.append(index)
+                strays = 0
+            else:
+                strays += 1
+            index += 1
+        if len(run) < MIN_CUT_MATCHES:
+            start += 1
+            continue
+        segments.append(
+            Segment(
+                start_ms=round(points[run[0]][0]),
+                end_ms=round(points[run[-1]][0]),
+                shift_ms=median(residuals[i] for i in run),
+                matches=len(run),
+            )
+        )
+        members.extend(run)
+        start = run[-1] + 1  # the strays after it may start the next run
+    return tuple(segments), members
+
+
+def _dense_indices(
+    hebrew: list[Cue], english: list[Cue], matches: list[Match], model: SyncModel
+) -> list[int]:
+    """Every dialogue line near a far-off sampled match or an end of the file.
+
+    Empty when every line was already translated.
+    """
+    dialogue = [i for i, cue in enumerate(hebrew) if is_dialogue(cue)]
+    if len(dialogue) <= SAMPLED_TRANSLATION_COUNT:
+        return []
+    reach = DENSE_SAMPLE_GAPS * -(
+        -(len(dialogue) - 1) // (SAMPLED_TRANSLATION_COUNT - 1)
+    )
+    position = {cue: p for p, cue in enumerate(dialogue)}
+    centres = [0, len(dialogue) - 1] + [
+        position[match.hebrew_index]
+        for match in matches
+        if abs(
+            english[match.english_index].start_ms
+            - (model.scale * hebrew[match.hebrew_index].start_ms + model.offset_ms)
+        )
+        >= MIN_CUT_SHIFT_MS
+    ]
+    return sorted(
+        {
+            dialogue[p]
+            for centre in centres
+            for p in range(
+                max(0, centre - reach), min(len(dialogue), centre + reach + 1)
+            )
+        }
+    )
+
+
+def _unsure_lines(hebrew: list[Cue], model: SyncModel) -> tuple[int, ...]:
+    """Start times of cues between a segment and the nearest main-fit anchor."""
+    anchors = [hebrew[match.hebrew_index].start_ms for match in model.anchors]
+    unsure = []
+    for segment in model.segments:
+        before = max((t for t in anchors if t < segment.start_ms), default=-1)
+        after = min((t for t in anchors if t > segment.end_ms), default=float("inf"))
+        unsure += [
+            cue.start_ms
+            for cue in hebrew
+            if (
+                before < cue.start_ms < segment.start_ms
+                or segment.end_ms < cue.start_ms < after
+            )
+            and not any(s.start_ms <= cue.start_ms <= s.end_ms for s in model.segments)
+        ]
+    return tuple(sorted(set(unsure)))
 
 
 def synchronize(
@@ -273,17 +469,38 @@ def synchronize(
     notify: Callable[[str], None] = lambda message: None,
 ) -> tuple[list[Cue], SyncModel]:
     """Sync from a spread sample of cues, falling back to translating every cue."""
+    known: dict[str, str] = {}
+
+    def remembered(texts: list[str]) -> list[str]:
+        # Later passes send only lines not yet translated. The first pass sends
+        # the sample exactly as sample_texts() lists it, so it hits the cache
+        # entry the batch filled while ffmpeg was reading.
+        missing = [text for text in texts if text not in known]
+        if missing:
+            known.update(zip(missing, translator(missing), strict=True))
+        return [known[text] for text in texts]
+
     dialogue_count = sum(1 for cue in hebrew if is_dialogue(cue))
     try:
-        matches = align_cues(hebrew, english, translator)
+        matches = align_cues(hebrew, english, remembered)
         model = fit_timing_model(hebrew, english, matches)
-    except RuntimeError:
+    except SyncError:  # not model or translation failures: retrying can't fix those
         if dialogue_count <= SAMPLED_TRANSLATION_COUNT:
             raise
         notify(
             f"Sample was not enough; translating all {dialogue_count} lines "
             "(this can take several minutes)..."
         )
-        matches = align_cues(hebrew, english, translator, max_translations=None)
+        matches = align_cues(hebrew, english, remembered, max_translations=None)
         model = fit_timing_model(hebrew, english, matches)
-    return [cue.shifted(model.scale, model.offset_ms) for cue in hebrew], model
+    else:
+        if dense := _dense_indices(hebrew, english, matches, model):
+            indices = sorted({*sample_texts(hebrew)[0], *dense})
+            matches = align_cues(hebrew, english, remembered, indices=indices)
+            try:
+                model = fit_timing_model(hebrew, english, matches)
+            except SyncError:  # the sampled fit stands; extra lines only refine it
+                pass
+    if model.segments:
+        model = replace(model, unsure_ms=_unsure_lines(hebrew, model))
+    return [model.place(cue) for cue in hebrew], model

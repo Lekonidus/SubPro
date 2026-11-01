@@ -12,7 +12,14 @@ if [[ ! -d .venv ]]; then
   fi
   "$PYTHON" -m venv .venv
 fi
-if ! .venv/bin/python -c 'import chardet, ctranslate2, huggingface_hub, rapidfuzz, tokenizers' 2>/dev/null; then
-  .venv/bin/pip install -r requirements.txt
+# Install when requirements.txt changed since the last install (a probe of a
+# hand-kept import list misses an added dependency), or when the venv can't
+# import them (after a Python upgrade the packages, pip included, sit in the old
+# lib/python3.X, so pip is restored first).
+if ! .venv/bin/python -c 'import chardet, ctranslate2, huggingface_hub, rapidfuzz, tokenizers' 2>/dev/null \
+  || [[ requirements.txt -nt .venv/.requirements-installed ]]; then
+  .venv/bin/python -m pip --version >/dev/null 2>&1 || .venv/bin/python -m ensurepip --upgrade
+  .venv/bin/python -m pip install -r requirements.txt
+  touch .venv/.requirements-installed
 fi
 exec .venv/bin/python subtitle_processor_gui.py "$@"

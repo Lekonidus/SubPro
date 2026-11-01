@@ -24,15 +24,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 try:
-    from extract_english import extract_english_srt
-    from rename_subtitles import (
-        collect_subtitles,
-        collect_videos,
-        pair_files,
-        plan_renames,
-    )
-    from srt_io import convert_to_utf8, load_srt, write_srt
-    from sync_align import synchronize
+    import batch
 except ModuleNotFoundError:
     sys.stderr.write(
         "A SubPro dependency is missing. From the SubPro folder run:\n"
@@ -423,7 +415,6 @@ class SubtitleProcessorGUI:
         self.video_dir = Path(video)
         self.subtitle_dir = Path(subs)
         self.sync_on = self.sync_enabled.get()
-        self.skipped: set[Path] = set()
         self.is_processing = True
         self.process_button.config(state="disabled")
         self.progress_var.set(0)
@@ -433,43 +424,18 @@ class SubtitleProcessorGUI:
     def process_subtitles(self) -> None:
         try:
             self.log_message("=== Starting Subtitle Processing ===")
-
-            sync_on = self.sync_on
-            self.log_message("\nStep 1: Converting subtitles to UTF-8...")
-            self.convert_to_utf8()
-            self.set_progress(25 if sync_on else 33)
-
-            if sync_on:
-                self.log_message("\nStep 2: Syncing subtitles to embedded English...")
-                self.sync_subtitles()
-                self.set_progress(50)
-
-            step = 3 if sync_on else 2
-            self.log_message(
-                f"\nStep {step}: Renaming subtitles to match video files..."
+            result = batch.run(
+                self.video_dir,
+                self.subtitle_dir,
+                self.sync_on,
+                self.log_message,
+                lambda fraction: self.set_progress(100 * fraction),
             )
-            self.rename_subtitles()
-            self.set_progress(75 if sync_on else 66)
-
-            step = 4 if sync_on else 3
-            self.log_message(
-                f"\nStep {step}: Moving subtitles into the video folder..."
-            )
-            self.move_subtitles_to_video_folder()
-            self.set_progress(100)
-
-            if self.skipped:
-                names = ", ".join(sorted(video.name for video in self.skipped))
-                self.log_message(
-                    f"\n⚠ Finished with {len(self.skipped)} skipped: {names}"
-                )
+            if message := result.summary():
+                self.log_message("\n⚠ Finished, with notes")
                 self.root.after(
                     0,
-                    lambda: messagebox.showwarning(
-                        "Finished with skipped files",
-                        f"{len(self.skipped)} subtitle(s) could not be synced and "
-                        "were left unchanged in the subtitle folder:\n" + names,
-                    ),
+                    lambda: messagebox.showwarning("Finished, with notes", message),
                 )
                 return
 
@@ -478,8 +444,8 @@ class SubtitleProcessorGUI:
                 0,
                 lambda: messagebox.showinfo(
                     "Success",
-                    "Subtitle processing completed successfully!\n"
-                    "Subtitle files were moved into the video folder.",
+                    f"{len(result.jobs)} subtitle(s) processed and placed next "
+                    "to their videos.",
                 ),
             )
 
@@ -499,192 +465,6 @@ class SubtitleProcessorGUI:
     def _finish_processing(self) -> None:
         self.is_processing = False
         self.process_button.config(state="normal")
-
-    def convert_to_utf8(self) -> None:
-        srt_files = collect_subtitles(self.subtitle_dir)
-
-        if not srt_files:
-            self.log_message("No SRT files found in subtitle folder.")
-            return
-
-        self.log_message(f"Found {len(srt_files)} SRT files to process.")
-
-        converted_count = 0
-        already_utf8_count = 0
-        failed_count = 0
-
-        for i, file_path in enumerate(srt_files):
-            try:
-                detected = convert_to_utf8(file_path)
-
-                if detected is None:
-                    self.log_message(f"✓ '{file_path.name}' is already UTF-8")
-                    already_utf8_count += 1
-                else:
-                    self.log_message(
-                        f"→ Converted '{file_path.name}' from {detected} to UTF-8"
-                    )
-                    converted_count += 1
-
-            except (OSError, UnicodeError) as error:
-                self.log_message(f"✗ Failed to convert '{file_path.name}': {error}")
-                failed_count += 1
-
-            share = 25 if self.sync_on else 33
-            self.set_progress((i + 1) / len(srt_files) * share)
-
-        self.log_message(
-            f"UTF-8 Conversion Summary: {converted_count} converted, "
-            f"{already_utf8_count} already UTF-8, {failed_count} failed"
-        )
-
-    def paired_files(self) -> list[tuple[Path, Path]]:
-        videos = collect_videos(self.video_dir)
-        subtitles = collect_subtitles(self.subtitle_dir)
-        self.log_message(
-            f"Found {len(videos)} video files and {len(subtitles)} subtitle files"
-        )
-        return pair_files(videos, subtitles)
-
-    def sync_subtitles(self) -> None:
-        pairs = self.paired_files()
-        completed = 0
-        for index, (video, subtitle) in enumerate(pairs):
-            self.log_message(
-                f"[{index + 1}/{len(pairs)}] '{subtitle.name}' → '{video.name}'"
-            )
-            # One bad video (no English track, too few matches) must not stop the
-            # batch; its subtitle is left untouched and skipped by later steps.
-            try:
-                english_path, track = extract_english_srt(video)
-                self.log_message(
-                    f"  Matching against {track.title or track.language} "
-                    "(translating, about a minute)..."
-                )
-                synced, model = synchronize(
-                    load_srt(subtitle),
-                    load_srt(english_path),
-                    notify=lambda message: self.log_message(f"  {message}"),
-                )
-                write_srt(subtitle, synced)
-            except Exception as error:  # noqa: BLE001 - reported per file
-                self.skipped.add(video)
-                self.log_message(f"  ✗ Skipped, left unchanged: {error}")
-            else:
-                completed += 1
-                self.log_message(
-                    f"  ✓ Shifted by {model.offset_ms / 1000:+.3f}s "
-                    f"(scale={model.scale:.8f}) from {len(model.anchors)} matched "
-                    f"lines, uncertainty ±{model.offset_error_ms:.0f}ms"
-                )
-            self.set_progress(25 + (index + 1) / len(pairs) * 25)
-        self.log_message(
-            f"Sync Summary: {completed} synchronized, {len(self.skipped)} skipped"
-        )
-
-    def rename_subtitles(self) -> None:
-        pairs = [
-            (video, subtitle)
-            for video, subtitle in self.paired_files()
-            if video not in self.skipped
-        ]
-        try:
-            renames = plan_renames(pairs, self.subtitle_dir)
-        except ValueError as error:
-            self.log_message(f"✗ Error: {error}")
-            raise RuntimeError(f"{error}; nothing was renamed") from error
-
-        renamed_count = 0
-        failed_count = 0
-
-        for i, (subtitle_file, new_path) in enumerate(renames):
-            new_name = new_path.name
-
-            try:
-                if subtitle_file.name != new_name:
-                    subtitle_file.rename(new_path)
-                    self.log_message(
-                        f"→ Renamed '{subtitle_file.name}' to '{new_name}'"
-                    )
-                    renamed_count += 1
-                else:
-                    self.log_message(
-                        f"✓ '{subtitle_file.name}' already has correct name"
-                    )
-            except OSError as error:
-                self.log_message(f"⚠ Error renaming '{subtitle_file.name}': {error}")
-                failed_count += 1
-
-            start = 50 if self.sync_on else 33
-            end = 75 if self.sync_on else 66
-            self.set_progress(start + ((i + 1) / len(renames) * (end - start)))
-
-        if failed_count:
-            raise RuntimeError(
-                f"Rename failed for {failed_count} subtitle file(s); "
-                "not moving files to the video folder."
-            )
-
-        self.log_message(
-            f"Rename Summary: {renamed_count} renamed, {failed_count} failed"
-        )
-
-    def move_subtitles_to_video_folder(self) -> None:
-        """Cut renamed .srt files from the subtitle folder into the video folder."""
-        video_folder = self.video_dir.resolve()
-        subtitle_folder = self.subtitle_dir.resolve()
-
-        if video_folder == subtitle_folder:
-            self.log_message(
-                "Subtitle folder is already the video folder; nothing to move."
-            )
-            return
-
-        skipped_names = {video.name for video in self.skipped}
-        video_files = [
-            video
-            for video in collect_videos(video_folder)
-            if video.name not in skipped_names
-        ]
-
-        moved_count = 0
-        failed_count = 0
-
-        for i, video_file in enumerate(video_files):
-            src = subtitle_folder / f"{video_file.stem}.srt"
-            dest = video_folder / src.name
-
-            if not src.exists():
-                self.log_message(f"⚠ Expected subtitle missing: '{src.name}'")
-                failed_count += 1
-                continue
-
-            # Copy beside the destination, then rename over it: works across
-            # devices (local → NAS) and never deletes the old subtitle before the
-            # new one is fully in place.
-            partial = dest.with_name(f".{dest.name}.part")
-            try:
-                shutil.copyfile(src, partial)
-                partial.replace(dest)
-                src.unlink()
-                self.log_message(f"→ Moved '{src.name}' → '{video_folder}'")
-                moved_count += 1
-            except OSError as error:
-                self.log_message(f"⚠ Error moving '{src.name}': {error}")
-                failed_count += 1
-            finally:
-                partial.unlink(missing_ok=True)
-
-            start = 75 if self.sync_on else 66
-            self.set_progress(
-                start + ((i + 1) / max(len(video_files), 1) * (100 - start))
-            )
-
-        self.log_message(f"Move Summary: {moved_count} moved, {failed_count} failed")
-        if failed_count:
-            raise RuntimeError(
-                f"Failed to move {failed_count} subtitle file(s) into the video folder."
-            )
 
 
 def main() -> None:

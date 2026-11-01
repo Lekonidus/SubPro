@@ -19,6 +19,19 @@ class LocalModelError(RuntimeError):
     pass
 
 
+def require_model(model_dir: Path = MODEL_DIR) -> None:
+    missing = [
+        name
+        for name in ("model.bin", "tokenizer.json")
+        if not (model_dir / name).is_file()
+    ]
+    if missing:
+        raise LocalModelError(
+            f"Local translation model is incomplete at {model_dir} (missing "
+            f"{', '.join(missing)}). Run: .venv/bin/python install_model.py"
+        )
+
+
 def translate_hebrew_local(
     texts: list[str],
     *,
@@ -28,11 +41,7 @@ def translate_hebrew_local(
     # Greedy decoding measures identical sync accuracy to beam search here, because
     # alignment only needs enough word overlap to match lines, and it is ~5x faster.
     """Translate all texts locally, loading and releasing the model for this call."""
-    if not (model_dir / "model.bin").is_file():
-        raise LocalModelError(
-            f"Local translation model is missing at {model_dir}. "
-            "Run: .venv/bin/python install_model.py"
-        )
+    require_model(model_dir)
 
     try:
         import ctranslate2
@@ -43,14 +52,21 @@ def translate_hebrew_local(
             ".venv/bin/pip install -r requirements.txt"
         ) from error
 
-    tokenizer = Tokenizer.from_file(str(model_dir / "tokenizer.json"))
-    translator = ctranslate2.Translator(
-        str(model_dir),
-        device="cpu",
-        compute_type="int8",
-        inter_threads=1,
-        intra_threads=os.cpu_count() or 8,
-    )
+    try:
+        tokenizer = Tokenizer.from_file(str(model_dir / "tokenizer.json"))
+        translator = ctranslate2.Translator(
+            str(model_dir),
+            device="cpu",
+            compute_type="int8",
+            inter_threads=1,
+            intra_threads=os.cpu_count() or 8,
+        )
+    except Exception as error:  # noqa: BLE001 - a damaged download or too little RAM
+        # Fails the same way for every video, so it stops a batch run.
+        raise LocalModelError(
+            f"Could not load the translation model at {model_dir}: {error}. "
+            "If the download was interrupted, run: .venv/bin/python install_model.py"
+        ) from error
 
     translated: list[str] = []
     try:

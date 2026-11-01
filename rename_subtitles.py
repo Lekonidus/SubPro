@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import re
+import unicodedata
 from pathlib import Path
 
 VIDEO_EXTENSIONS = (
@@ -55,38 +56,76 @@ def natural_key(path: Path) -> list[int | str]:
     ]
 
 
+def _names(paths: list[Path]) -> str:
+    return ", ".join(path.name for path in paths)
+
+
+def _show_name(path: Path) -> str:
+    """Latin letters and digits before the episode number.
+
+    The.Office.S01E02 → theoffice; Shōgun (2024) - S01E03 → shogun2024. A name in
+    another script (a Hebrew title) gives "", which means "can't tell".
+    """
+    match = _EPISODE.search(path.stem)
+    prefix = path.stem[: match.start()] if match else path.stem
+    plain = unicodedata.normalize("NFKD", prefix.lower())
+    if any(
+        char.isalpha() and not char.isascii()
+        for char in plain
+        if not unicodedata.combining(char)
+    ):
+        return ""
+    return "".join(char for char in plain if char.isascii() and char.isalnum())
+
+
+def same_show(video: Path, subtitle: Path) -> bool:
+    """False only when both names are readable and neither contains the other.
+
+    A bare "S01E02.srt" carries no name, and "Office" vs "The.Office.US" are the
+    same show written shorter or longer.
+    """
+    a, b = _show_name(video), _show_name(subtitle)
+    return not a or not b or a in b or b in a
+
+
 def pair_files(
     video_files: list[Path], subtitle_files: list[Path]
 ) -> list[tuple[Path, Path]]:
-    """Pair each video with its subtitle.
+    """Pair each subtitle with its video.
 
-    Uses season/episode numbers when every file has a distinct one, so differently
-    named releases still line up; otherwise falls back to natural name order.
+    When every video has its own season/episode number and the subtitles use
+    episode numbers too, pair strictly by number: differently named releases
+    still line up, and either side may be a subset (a season pack against the
+    episodes downloaded so far, or a re-run for a few episodes); whatever has
+    no partner is left out. Otherwise fall back to natural name order, which
+    needs exactly one subtitle per video.
     """
+    videos = {episode_key(video): video for video in video_files}
+    keyed = [sub for sub in subtitle_files if episode_key(sub) is not None]
+    if keyed and None not in videos and len(videos) == len(video_files):
+        # Mixing numbered and unnumbered subtitles, or two subtitles for one
+        # episode, has no safe pairing; name order would attach wrong files.
+        unnumbered = [sub for sub in subtitle_files if episode_key(sub) is None]
+        if unnumbered:
+            raise ValueError("No season/episode number in: " + _names(unnumbered))
+        by_key: dict[tuple[int, int], list[Path]] = {}
+        for sub in subtitle_files:
+            by_key.setdefault(episode_key(sub), []).append(sub)
+        duplicates = [subs for subs in by_key.values() if len(subs) > 1]
+        if duplicates:
+            raise ValueError(
+                "Several subtitles for one episode: "
+                + "; ".join(_names(subs) for subs in duplicates)
+            )
+        # Subtitles for episodes not downloaded yet (a season pack) wait for them.
+        return [
+            (videos[key], by_key[key][0]) for key in sorted(by_key) if key in videos
+        ]
     if len(video_files) != len(subtitle_files):
         raise ValueError(
             f"Found {len(video_files)} video file(s) but "
             f"{len(subtitle_files)} subtitle file(s)"
         )
-    videos = {episode_key(video): video for video in video_files}
-    subtitles = {episode_key(sub): sub for sub in subtitle_files}
-    if (
-        None not in videos
-        and None not in subtitles
-        and len(videos) == len(video_files)
-        and len(subtitles) == len(subtitle_files)
-    ):
-        if videos.keys() != subtitles.keys():
-
-            def names(keys: set) -> str:
-                return ", ".join(f"S{s:02d}E{e:02d}" for s, e in sorted(keys))
-
-            raise ValueError(
-                "Episode numbers don't match: videos without a subtitle: "
-                f"{names(videos.keys() - subtitles.keys())}; subtitles without "
-                f"a video: {names(subtitles.keys() - videos.keys())}"
-            )
-        return [(videos[key], subtitles[key]) for key in sorted(videos)]
     return list(
         zip(
             sorted(video_files, key=natural_key),
@@ -137,12 +176,17 @@ def rename_subtitles(video_folder: Path, subtitle_folder: Path) -> None:
     )
 
     try:
-        renames = plan_renames(pair_files(video_files, subtitle_files), subtitle_folder)
+        pairs = pair_files(video_files, subtitle_files)
+        renames = plan_renames(pairs, subtitle_folder)
     except ValueError as error:
         print(f"❌ Error: {error}")
         print("Aborting rename operation.")
         return
 
+    partial = len(pairs) != len(video_files) or len(pairs) != len(subtitle_files)
+    for video, sub in pairs:
+        if partial and not same_show(video, sub):
+            print(f"⚠️ Show name differs: '{sub.name}' → '{video.name}'")
     for sub, new_path in renames:
         print(f"Renaming '{sub.name}' → '{new_path.name}'")
         try:

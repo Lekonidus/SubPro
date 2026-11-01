@@ -8,22 +8,7 @@ from pathlib import Path
 
 from extract_english import extract_english_srt
 from srt_io import load_srt, write_srt
-from sync_align import SyncModel, synchronize
-
-
-def sync_file(
-    video: str | Path,
-    hebrew_srt: str | Path,
-    output: str | Path | None = None,
-    english_srt: str | Path | None = None,
-) -> SyncModel:
-    hebrew_srt = Path(hebrew_srt)
-    if english_srt is None:
-        english_srt, _ = extract_english_srt(video)
-    output = Path(output) if output else hebrew_srt
-    synchronized, model = synchronize(load_srt(hebrew_srt), load_srt(english_srt))
-    write_srt(output, synchronized)
-    return model
+from sync_align import synchronize
 
 
 def _format_ms(value: float) -> str:
@@ -69,6 +54,8 @@ def main() -> None:
 
     output = args.output or args.hebrew_srt
     write_srt(output, synchronized)
+    for note in model.notes():
+        print(f"Warning: {note}")
     track_name = f" ({track.title})" if track else ""
     print(
         f"\nSynced with {len(model.anchors)} anchors{track_name}: "

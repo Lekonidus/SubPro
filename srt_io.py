@@ -50,36 +50,108 @@ def _looks_hebrew(text: str) -> bool:
     return letters > 0 and in_words >= 0.8 * letters
 
 
-def detect_encoding(data: bytes) -> str:
+_UNDECODED = re.compile(r"[\udc80-\udcff]")
+
+
+def _decode_cp1255(line: bytes) -> str:
+    """cp1255 as Windows and browsers read it; U+FFFD for bytes it leaves undefined.
+
+    Python's cp1255 codec lacks 0xCA, which Windows-1255 (and the WHATWG encoding
+    standard) map to U+05BA HEBREW POINT HOLAM HASER FOR VAV, a vowel point used
+    in subtitles with nikud (songs, children's shows).
+    """
+    text = line.decode("cp1255", errors="surrogateescape").replace("\udcca", "\u05ba")
+    return _UNDECODED.sub("\ufffd", text)
+
+
+def _decode_lines(data: bytes) -> tuple[str, int, bool]:
+    """Decode each line as UTF-8 when it is valid UTF-8, else as cp1255.
+
+    Returns the text, how many bytes cp1255 could not decode (replaced with
+    U+FFFD) and whether any line was UTF-8 with non-ASCII text in it.
+    A file-wide decode would let one stray byte, or a UTF-8 credits line pasted
+    above a cp1255 body, hand the whole file to chardet's guess (MacCyrillic,
+    KZ1048, ...), which turns every Hebrew letter into Cyrillic.
+    """
+    lines = []
+    unreadable = 0
+    utf8_lines = False
+    for line in data.splitlines(keepends=True):
+        try:
+            text = line.decode("utf-8")
+            utf8_lines = utf8_lines or not line.isascii()
+        except UnicodeDecodeError:
+            text = _decode_cp1255(line)
+            unreadable += text.count("\ufffd")
+        lines.append(text)
+    return "".join(lines), unreadable, utf8_lines
+
+
+def decode_subtitle(data: bytes) -> tuple[str, str]:
+    """Return the text and a label for the encoding it was read as.
+
+    Raises UnicodeError when the bytes are neither UTF-8, nor plausibly Hebrew,
+    nor decodable as chardet's guess, so callers leave the file untouched.
+    """
     if data.startswith(b"\xef\xbb\xbf"):
-        return "utf-8-sig"
+        return data.decode("utf-8-sig"), "utf-8-sig"
     try:
-        data.decode("utf-8")
-        return "utf-8"
+        return data.decode("utf-8"), "utf-8"
     except UnicodeDecodeError:
         pass
     # chardet guesses near-randomly on short files (KZ1048, MacCyrillic, ...) and
     # labels Hebrew as ISO-8859-8, which lacks the …, “” and nikud that cp1255
     # subtitles use, so prefer cp1255 whenever the text is plausibly Hebrew.
+    text, unreadable, utf8_lines = _decode_lines(data)
     guess = (chardet.detect(data).get("encoding") or "").lower()
+    # Cyrillic or Greek read as cp1255 also forms Hebrew-looking words, but hits
+    # the bytes cp1255 leaves undefined on almost every line; real Hebrew rarely does.
+    high = sum(byte >= 0x80 for byte in data)
+    mostly_readable = unreadable <= max(2, high // 100)
+    if not guess or guess in _HEBREW_ENCODINGS or (
+        mostly_readable and _looks_hebrew(text)
+    ):
+        label = "cp1255"
+        if utf8_lines:
+            label += " mixed with UTF-8 lines"
+        if unreadable:
+            label += f", {unreadable} unreadable byte(s) replaced with �"
+        return text, label
     try:
-        text = data.decode("cp1255")
-    except UnicodeDecodeError:
-        return guess or "cp1255"
-    if not guess or guess in _HEBREW_ENCODINGS or _looks_hebrew(text):
-        return "cp1255"
-    return guess
+        return data.decode(guess), guess
+    except (LookupError, UnicodeError) as error:
+        # chardet 5/6 can name codecs Python lacks (EUC-TW, ISO-2022-CN).
+        raise UnicodeError(
+            f"unknown text encoding (chardet guessed {guess})"
+        ) from error
 
 
-def convert_to_utf8(path: str | Path) -> str | None:
-    """Rewrite a file as UTF-8; return its old encoding, or None if already UTF-8."""
+@dataclass(frozen=True, slots=True)
+class Conversion:
+    encoding: str  # what the file was read as, e.g. "cp1255"
+    replaced: int = 0  # bytes no encoding could read, now U+FFFD (�)
+    backup: Path | None = None  # the original bytes, kept whenever replaced > 0
+
+
+def convert_to_utf8(path: str | Path) -> Conversion | None:
+    """Rewrite a file as UTF-8; None if it already is.
+
+    When some bytes can't be read, the original is first copied to
+    `<name>.orig` (never overwritten), so the repair can be redone by hand.
+    """
     path = Path(path)
     data = path.read_bytes()
-    encoding = detect_encoding(data)
+    text, encoding = decode_subtitle(data)
     if encoding == "utf-8":
         return None
-    _replace_text(path, data.decode(encoding), newline="")
-    return encoding
+    replaced = text.count("\ufffd")
+    backup = None
+    if replaced:
+        backup = path.with_name(f"{path.name}.orig")
+        if not backup.exists():
+            backup.write_bytes(data)
+    _replace_text(path, text, newline="")
+    return Conversion(encoding, replaced, backup)
 
 
 def _is_index(line: str) -> bool:
@@ -135,8 +207,8 @@ def parse_srt(text: str) -> list[Cue]:
 
 
 def load_srt(path: str | Path) -> list[Cue]:
-    data = Path(path).read_bytes()
-    return parse_srt(data.decode(detect_encoding(data), errors="replace"))
+    text, _ = decode_subtitle(Path(path).read_bytes())
+    return parse_srt(text)
 
 
 def _timestamp(milliseconds: int) -> str:
